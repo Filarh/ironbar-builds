@@ -1,0 +1,136 @@
+name: build-ironbar-pr1729
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if a release for this commit already exists"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 8 * * *"   # daily
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: JakeStanger/ironbar
+  PR: "1729"
+
+jobs:
+  decide:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      skip: ${{ steps.d.outputs.skip }}
+      ref: ${{ steps.d.outputs.ref }}
+      sha: ${{ steps.d.outputs.sha }}
+      short: ${{ steps.d.outputs.short }}
+      tag: ${{ steps.d.outputs.tag }}
+      label: ${{ steps.d.outputs.label }}
+      merged: ${{ steps.d.outputs.merged }}
+    steps:
+      - name: Decide what to build
+        id: d
+        run: |
+          set -euo pipefail
+          pr=$(gh api "repos/$UPSTREAM/pulls/$PR")
+          merged=$(jq -r .merged <<<"$pr")
+          if [ "$merged" = "true" ]; then
+            # PR is merged: build upstream master (which contains the merge)
+            sha=$(git ls-remote "https://github.com/$UPSTREAM" refs/heads/master | cut -f1)
+            ref=refs/heads/master
+            short=${sha:0:7}
+            tag="upstream-$short"
+            label=merged
+          else
+            sha=$(jq -r .head.sha <<<"$pr")
+            ref="refs/pull/$PR/head"
+            short=${sha:0:7}
+            tag="pr$PR-$short"
+            label="r$PR"
+          fi
+          {
+            echo "merged=$merged"; echo "sha=$sha"; echo "ref=$ref"
+            echo "short=$short"; echo "tag=$tag"; echo "label=$label"
+          } >> "$GITHUB_OUTPUT"
+          skip=false
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ inputs.force }}" != "true" ]; then
+              skip=true
+            fi
+          fi
+          # Once merged, build only once per day at most: skip schedule runs if an
+          # upstream-* release already exists for any commit (PR is no longer moving).
+          if [ "$merged" = "true" ] && [ "${{ github.event_name }}" = "schedule" ] && \
+             gh release list -R "$GITHUB_REPOSITORY" --json tagName --jq '.[].tagName' | grep -q '^upstream-'; then
+            skip=true
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          echo "merged=$merged ref=$ref sha=$sha tag=$tag skip=$skip"
+
+  build:
+    needs: decide
+    if: needs.decide.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.decide.outputs.tag }}
+      SHA: ${{ needs.decide.outputs.sha }}
+      REF: ${{ needs.decide.outputs.ref }}
+      MERGED: ${{ needs.decide.outputs.merged }}
+    steps:
+      - name: Install build deps
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git github-cli rust \
+            cairo dbus gdk-pixbuf2 glib2 glibc gtk4 gtk4-layer-shell libevdev libgcc \
+            libinput libpulse luajit lua51-lgi pango systemd-libs
+
+      - name: Checkout packaging
+        uses: actions/checkout@v4
+
+      - name: Fetch ironbar source
+        run: |
+          set -e
+          git config --global --add safe.directory '*'
+          git init -q ironbar
+          cd ironbar
+          git fetch --depth=1 "https://github.com/$UPSTREAM" "$SHA" || \
+            git fetch --depth=1 "https://github.com/$UPSTREAM" "$REF"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SHA"
+          git log -1 --format='%H %s'
+
+      - name: makepkg (non-root)
+        env:
+          _BUILD_LABEL: ${{ needs.decide.outputs.label }}
+        run: |
+          set -e
+          useradd -m builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+          su builder -c "cd '$GITHUB_WORKSPACE' && _BUILD_LABEL='$_BUILD_LABEL' makepkg --noconfirm --nodeps 2>&1"
+          ls -l ./*.pkg.tar.zst
+
+      - name: Release
+        run: |
+          set -e
+          pkg=$(ls ./*.pkg.tar.zst)
+          ver=$(basename "$pkg" | sed -E 's/^ironbar-(.*)-x86_64\.pkg\.tar\.zst$/\1/')
+          if [ "$MERGED" = "true" ]; then
+            notes="PR $UPSTREAM#$PR has been **merged** upstream, so this is a build of upstream master @ $SHA (no longer the PR branch)."
+          else
+            notes="Build of $UPSTREAM PR #$PR (\`app_blacklist\` for the volume module), head $SHA (refs/pull/$PR/head), unmodified."
+          fi
+          notes="$notes
+
+          Arch package \`ironbar $ver\`, built in archlinux:latest with RUSTFLAGS \`-C target-cpu=haswell\` (x86-64-v3/Haswell only).
+          sha256: \`$(sha256sum "$pkg" | cut -d' ' -f1)\`"
+          gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" "$pkg" -R "$GITHUB_REPOSITORY" \
+            --title "ironbar $ver" --notes "$notes" --latest

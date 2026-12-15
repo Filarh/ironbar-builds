@@ -60,7 +60,8 @@ build() {
   cd $_pkgname
   export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=haswell"
 
-  cargo build --frozen --release
+  # master (0.20.0-pre) is a workspace: daemon `ironbard` (root crate) + CLI `ironbar` (ironbar-cli)
+  cargo build --frozen --release --workspace
 
   local _shell
   for _shell in bash fish zsh; do
@@ -71,12 +72,12 @@ build() {
 check() {
   cd $_pkgname
   export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=haswell"
-  cargo test --frozen
+  cargo test --frozen --workspace
 }
 
 package() {
   cd $_pkgname
-  install -vDm 755 target/release/$_pkgname -t "$pkgdir/usr/bin/"
+  install -vDm 755 target/release/{ironbar,ironbard} -t "$pkgdir/usr/bin/"
   install -vDm 644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
   install -vDm 644 {README,CHANGELOG}.md -t "$pkgdir/usr/share/doc/$pkgname/"
   install -vDm 644 $_pkgname.bash "$pkgdir/usr/share/bash-completion/completions/$_pkgname"
